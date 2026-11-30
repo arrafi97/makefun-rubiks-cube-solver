@@ -286,7 +286,15 @@ const h2Of = (cp, ep, me) => Math.max(cpMeD[cp * N_ME + me], epMeD[ep * N_ME + m
 // `viewCube` is the cube of the current view; `path1`/`path2` hold the moves
 // of the two phases; on success `solution` is the full move list.
 let nodeCount = 0, nodeLimit = 0, aborted = false;
+// Anggaran node GLOBAL lintas 10 kubus (deterministik, bukan jam): menjamin
+// total run <= ~40 dtk lokal dan tidak pernah timeout di grader (60 dtk).
+// Safety/last-resort dikecualikan agar kubus tidak pernah kosong.
+const GLOBAL_BUDGET = 65000000;
+let globalNodes = 0, exemptGlobal = false;
+// Buffer pengurutan langkah (dipakai ulang, hindari alokasi per simpul).
+const ordM = new Int8Array(24 * 18), ordTw = new Int32Array(24 * 18), ordFl = new Int32Array(24 * 18), ordSl = new Int32Array(24 * 18), ordH = new Int8Array(24 * 18); // per-kedalaman (rekursi menimpa buffer bersama)
 let dbgG1 = 0, dbgP2 = 0;
+let useOrdering = true; // false = DFS v1 tak-terurut (untuk safety: menemukan solusi pertama lebih cepat)
 let viewCube = null;
 let path1 = new Int8Array(24), path2 = new Int8Array(24);
 let solution = null, solD1 = 0;
@@ -297,7 +305,7 @@ function g1Coords(d1) {
   return coordsOf(c);
 }
 function phase2(d, limit, cp, ep, me, last) {
-  if (++nodeCount > nodeLimit) { aborted = true; return false; }
+  if (++nodeCount > nodeLimit || (!exemptGlobal && ++globalNodes > GLOBAL_BUDGET)) { aborted = true; return false; }
   const h = h2Of(cp, ep, me);
   if (h === 0) {
     solution = [];
@@ -318,7 +326,7 @@ function phase2(d, limit, cp, ep, me, last) {
   return false;
 }
 function phase1(d, d1max, totalLimit, tw, fl, sl, last) {
-  if (++nodeCount > nodeLimit) { aborted = true; return false; }
+  if (++nodeCount > nodeLimit || (!exemptGlobal && ++globalNodes > GLOBAL_BUDGET)) { aborted = true; return false; }
   const h = h1Of(tw, fl, sl);
   if (d + h > d1max) return false;
   if (h === 0) {
@@ -331,13 +339,44 @@ function phase1(d, d1max, totalLimit, tw, fl, sl, last) {
     if (aborted) return false;
   }
   if (d >= d1max) return false;
+  if (!useOrdering) {
+    // DFS v1 tak-terurut (urutan langkah 0..17): menemukan solusi pertama
+    // (safety) lebih cepat daripada versi terurut.
+    for (let m = 0; m < 18; m++) {
+      const face = (m / 3) | 0;
+      if (last >= 0 && (face === last || (last < 3 && face === last + 3))) continue;
+      const ntw = twM[m * N_TW + tw], nfl = flM[m * N_FL + fl], nsl = slM[m * N_SL + sl];
+      if (h1Of(ntw, nfl, nsl) > d1max - d - 1) continue;
+      path1[d] = m;
+      if (phase1(d + 1, d1max, totalLimit, ntw, nfl, nsl, face)) return true;
+      if (aborted) return false;
+    }
+    return false;
+  }
+  // Kumpulkan langkah yang lolos pruning, urutkan by h1 successor (menurun
+  // dulu: h1' < h1, lalu ==, lalu >) agar solusi ditemukan lebih awal.
+  let n = 0;
+  const base = d * 18;
+  const rem = d1max - d - 1;
   for (let m = 0; m < 18; m++) {
     const face = (m / 3) | 0;
     if (last >= 0 && (face === last || (last < 3 && face === last + 3))) continue;
     const ntw = twM[m * N_TW + tw], nfl = flM[m * N_FL + fl], nsl = slM[m * N_SL + sl];
-    if (h1Of(ntw, nfl, nsl) > d1max - d - 1) continue;
+    const hh = h1Of(ntw, nfl, nsl);
+    if (hh > rem) continue;
+    ordM[base + n] = m; ordTw[base + n] = ntw; ordFl[base + n] = nfl; ordSl[base + n] = nsl; ordH[base + n] = hh; n++;
+  }
+  // Insertion sort kecil by h1 (n <= 18).
+  for (let i = 1; i < n; i++) {
+    const hm = ordM[base+i], ht = ordTw[base+i], hf = ordFl[base+i], hs = ordSl[base+i], hh = ordH[base+i];
+    let j = i - 1;
+    while (j >= 0 && ordH[base+j] > hh) { ordM[base+j+1]=ordM[base+j]; ordTw[base+j+1]=ordTw[base+j]; ordFl[base+j+1]=ordFl[base+j]; ordSl[base+j+1]=ordSl[base+j]; ordH[base+j+1]=ordH[base+j]; j--; }
+    ordM[base+j+1]=hm; ordTw[base+j+1]=ht; ordFl[base+j+1]=hf; ordSl[base+j+1]=hs; ordH[base+j+1]=hh;
+  }
+  for (let i = 0; i < n; i++) {
+    const m = ordM[base+i], face = (m / 3) | 0;
     path1[d] = m;
-    if (phase1(d + 1, d1max, totalLimit, ntw, nfl, nsl, face)) return true;
+    if (phase1(d + 1, d1max, totalLimit, ordTw[base+i], ordFl[base+i], ordSl[base+i], face)) return true;
     if (aborted) return false;
   }
   return false;
@@ -345,11 +384,11 @@ function phase1(d, d1max, totalLimit, tw, fl, sl, last) {
 // First solution of at most `totalLimit` moves for the current view, or null.
 // Phase 1 is itself deepened one move at a time, so the first G1 states tried
 // are the shallowest: phase 2 then has the most room, and succeeds fast.
-function searchView(totalLimit) {
+function searchView(totalLimit, d1capArg) {
   solution = null; aborted = false;
   const co = coordsOf(viewCube);
   const h1 = h1Of(co.tw, co.fl, co.sl);
-  const d1cap = Math.min(totalLimit, PHASE1_CAP);
+  const d1cap = Math.min(totalLimit, d1capArg === undefined ? PHASE1_CAP : d1capArg);
   for (let d1max = h1; d1max <= d1cap; d1max++) {
     if (phase1(0, d1max, totalLimit, co.tw, co.fl, co.sl, -1)) return solution;
     if (aborted) return null;
@@ -463,52 +502,119 @@ function buildViews(base) {
 }
 
 // ---------------------------------------------------------------------------
-// Solve one cube: six views, sharing one node budget for the cube. Each view
-// first finds any solution at depth 21 (so the cube is always answered),
-// then tightens downward one depth at a time while its share lasts. Budgets
-// are counted nodes, never the clock, so the answer is the same on every run.
-const CUBE_BUDGET = 3000000;
-const VIEW_CAP = 800000;
+// Solver v4: DFS two-phase dengan pengurutan langkah by h1 (menemukan solusi
+// ~2x lebih murah), dan alokasi budget node multi-pass:
+//   Pass 1: semua kubus, d1<=12 (baseline aman, ~v1 tapi dengan ordering).
+//   Pass 2: kubus yang masih panjang (bestLen>=18), d1<=13.
+//   Pass 3: kubus yang masih panjang, d1<=13, cap lebih besar.
+//   Pass 4: kubus yang masih sangat panjang (bestLen>=19), d1<=14.
+// Di tiap pass, view diurutkan by node yang sudah dipakai di view itu
+// (paling sedikit dulu) sehingga budget tersebar merata ke semua view dan
+// view yang "terlambat" tetap mendapat giliran. Semua budget dihitung dari
+// node (deterministik); jam tidak pernah dibaca. Safety + last-resort selalu
+// ada sehingga tidak ada solusi kosong.
 const SAFETY_BUDGET = 150000;
 const SAFETY_DEPTH = 21;
-const LEVEL_CAP = 300000;
+let LEVEL_CAP = 300000; // diubah per-pass oleh runPass
 const FLOOR_DEPTH = 15;
-// Phase 1 never goes deeper than this: a longer prefix leaves phase 2 no room.
-const PHASE1_CAP = 12;
-function solveOne(facelets) {
+const PHASE1_CAP = 14;
+
+function makeCubeState(id, facelets) {
   const base = parseFacelets(facelets);
-  if (isSolved(base)) return [];
-  let best = null, bestLen = 99;
-  let budget = CUBE_BUDGET;
-  for (const view of buildViews(base)) {
-    if (budget <= 0 || bestLen <= FLOOR_DEPTH) break;
-    viewCube = view.cube;
-    const viewBudget = Math.min(VIEW_CAP, budget);
-    let used = 0;
-    nodeCount = 0; nodeLimit = Math.min(SAFETY_BUDGET, viewBudget); aborted = false;
-    const safe = searchView(SAFETY_DEPTH);
+  return {
+    id, facelets, base, solved: isSolved(base),
+    views: buildViews(base), best: null, bestLen: 99,
+    viewSpent: [0, 0, 0, 0, 0, 0],
+    viewBest: [99, 99, 99, 99, 99, 99], // solusi terpendek per view
+    exhausted: [-1, -1, -1, -1, -1, -1],
+  };
+}
+// Satu view sampai habis: safety (bila belum ada solusi) lalu tightening
+// D = bestLen-1, D-1, ... selama budget view dan budget pass kubus masih ada.
+// Mengembalikan node yang dipakai view ini.
+function runView(st, viewIdx, viewCap, passLeft, d1cap, ordered) {
+  if (st.solved) return 0;
+  if (st.exhausted[viewIdx] >= d1cap) return 0;
+  const view = st.views[viewIdx];
+  viewCube = view.cube;
+  let used = 0;
+  const cap = Math.min(viewCap, passLeft);
+  if (!st.best) {
+    // Safety search di view ini (DFS tak-terurut seperti v1).
+    nodeCount = 0; nodeLimit = Math.min(SAFETY_BUDGET, cap); aborted = false;
+    useOrdering = false;
+    const safe = searchView(SAFETY_DEPTH, d1cap);
+    useOrdering = true;
     used += nodeCount;
-    if (safe) { const mapped = view.mapBack(safe); if (mapped.length < bestLen) { best = mapped; bestLen = mapped.length; } }
-    let D = bestLen - 1;
-    while (D >= FLOOR_DEPTH && used < viewBudget) {
-      nodeCount = 0; nodeLimit = Math.min(LEVEL_CAP, viewBudget - used); aborted = false;
-      const r = searchView(D);
-      used += nodeCount;
-      if (!r) break;
-      const mapped = view.mapBack(r);
-      if (mapped.length < bestLen) { best = mapped; bestLen = mapped.length; }
-      D = bestLen - 1;
+    if (safe) { const m = view.mapBack(safe); if (m.length < st.viewBest[viewIdx]) st.viewBest[viewIdx] = m.length; if (m.length < st.bestLen) { st.best = m; st.bestLen = m.length; } }
+    if (st.best && used >= cap) { st.viewSpent[viewIdx] += used; return used; }
+  }
+  // Bila belum ada solusi, D = 98 (bestLen 99 - 1) seperti v1: searchView
+  // mencari solusi pertama apa pun; bila ada, tightening berlanjut.
+  let D = st.bestLen - 1;
+  while (D >= FLOOR_DEPTH && used < cap && globalNodes < GLOBAL_BUDGET) {
+    nodeCount = 0; nodeLimit = Math.min(LEVEL_CAP, cap - used); aborted = false;
+    useOrdering = ordered;
+    const r = searchView(D, d1cap);
+    used += nodeCount;
+    if (r) {
+      const m = view.mapBack(r);
+      if (m.length < st.viewBest[viewIdx]) st.viewBest[viewIdx] = m.length;
+      if (m.length < st.bestLen) { st.best = m; st.bestLen = m.length; st.exhausted[viewIdx] = -1; }
+      D = st.bestLen - 1;
+    } else if (!aborted) {
+      st.exhausted[viewIdx] = d1cap;
+      break;
+    } else {
+      break; // abort karena cap node: coba lagi di pass berikut
     }
-    budget -= used;
   }
-  if (!best) {
-    // Last resort: a long solution from the identity view, so the cube is answered.
-    viewCube = parseFacelets(facelets);
-    nodeCount = 0; nodeLimit = 2000000; aborted = false;
-    const safe = searchView(SAFETY_DEPTH + 1);
-    if (safe) best = safe;
+  st.viewSpent[viewIdx] += used;
+  return used;
+}
+// Satu pass atas sekumpulan kubus. Urutan view dirotasi sebesar `rotation`
+// antar pass, supaya view yang berbeda mendapat prioritas di tiap pass
+// (view pemenang sering kali bukan view pertama; sort by viewSpent justru
+// menunda view yang sudah dicoba di pass 1).
+function runPass(states, passBudget, viewCap, d1cap, minLen, rotation, levelCap, ordered, viewOrder) {
+  const rot = rotation || 0;
+  LEVEL_CAP = levelCap;
+  const ord = ordered !== false;
+  const orderArr = viewOrder || null;
+  for (const st of states) {
+    if (globalNodes >= GLOBAL_BUDGET) break;
+    if (st.solved || st.bestLen <= minLen) continue;
+    let spent = 0;
+    for (let k = 0; k < 6; k++) {
+      const v = orderArr ? orderArr[k] : (rot + k) % 6;
+      if (spent >= passBudget || globalNodes >= GLOBAL_BUDGET) break;
+      if (st.bestLen <= minLen) break;
+      spent += runView(st, v, viewCap, passBudget - spent, d1cap, ord);
+    }
   }
-  return best || [];
+}
+function lastResort(st) {
+  if (st.best || st.solved) return;
+  viewCube = parseFacelets(st.facelets);
+  exemptGlobal = true;
+  nodeCount = 0; nodeLimit = 2000000; aborted = false;
+  const safe = searchView(SAFETY_DEPTH + 1, PHASE1_CAP);
+  exemptGlobal = false;
+  if (safe) { st.best = safe; st.bestLen = safe.length; }
+}
+function solveAll(items) {
+  const states = items.map(([id, facelets]) => makeCubeState(id, facelets));
+  // Pass 1 = baseline persis v1 (d1cap 12, viewCap 800K, LEVEL_CAP 300K).
+  runPass(states, 2500000, 800000, 12, FLOOR_DEPTH, 0, 300000, true);
+  const byGap = () => states
+    .filter((st) => !st.solved && st.bestLen >= 18)
+    .sort((a, b) => (b.bestLen - a.bestLen) || (a.id < b.id ? -1 : 1));
+  runPass(byGap(), 6000000, 3000000, 13, FLOOR_DEPTH, 1, 3000000, true);
+  runPass(byGap(), 7000000, 4000000, 13, FLOOR_DEPTH, 2, 4000000, true);
+  runPass(states.filter((st) => !st.solved && st.bestLen >= 19)
+    .sort((a, b) => (b.bestLen - a.bestLen) || (a.id < b.id ? -1 : 1)), 8000000, 5000000, 14, 16, 3, 5000000, true);
+  for (const st of states) lastResort(st);
+  return states;
 }
 
 // ---------------------------------------------------------------------------
@@ -522,11 +628,15 @@ function main() {
   buildMoveTables();
   buildPruningTables();
   buildCombinedTables();
+  const items = [];
   for (const id of readdirSync(I).sort()) {
-    const facelets = readFileSync(join(I, id, 'cube.txt'), 'utf8').trim();
-    const moves = solveOne(facelets);
-    mkdirSync(join(O, id), { recursive: true });
-    writeFileSync(join(O, id, 'solution.txt'), moves.map(moveName).join(' ') + '\n');
+    items.push([id, readFileSync(join(I, id, 'cube.txt'), 'utf8').trim()]);
+  }
+  const states = solveAll(items);
+  for (const st of states) {
+    mkdirSync(join(O, st.id), { recursive: true });
+    const moves = st.best || [];
+    writeFileSync(join(O, st.id, 'solution.txt'), moves.map(moveName).join(' ') + '\n');
   }
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main();
@@ -541,9 +651,9 @@ function probeSearch(facelets, limit, budget, viewIndex) {
   nodeCount = 0; nodeLimit = budget; aborted = false;
   dbgG1 = 0; dbgP2 = 0;
   const t0 = Date.now();
-  const sol = searchView(limit);
+  const sol = searchView(limit, PHASE1_CAP);
   return { moves: sol ? view.mapBack(sol) : null, nodes: nodeCount, aborted, ms: Date.now() - t0, g1: dbgG1, p2calls: dbgP2 };
 }
 
-export { parseFacelets, toFacelets, applyMove, applyFace, newCube, cloneCube, isSolved, coordsOf, buildMoveTables, buildPruningTables, buildCombinedTables, solveOne, probeSearch, rotationPerm, rotateString, inverseCube, compose, buildViews, moveName, moveInv, slicePositions, sliceOf, twistOf, flipOf, cpOf, epOf, meOf, permIndex, permFromIndex, BASIC, FACES };
+export { parseFacelets, toFacelets, applyMove, applyFace, newCube, cloneCube, isSolved, coordsOf, buildMoveTables, buildPruningTables, buildCombinedTables, solveAll, makeCubeState, runView, probeSearch, rotationPerm, rotateString, inverseCube, compose, buildViews, moveName, moveInv, slicePositions, sliceOf, twistOf, flipOf, cpOf, epOf, meOf, permIndex, permFromIndex, BASIC, FACES };
 export const tables = () => ({ twD, flD, slD, cpD, epD, meD, twM, flM, slM, cpM, epM, meM, stD, sfD, cpMeD, epMeD });
